@@ -189,8 +189,12 @@ it("drains a bounded prefix of a replay burst, then resumes at its last delivere
       signal: AbortSignal.timeout(5000),
       params: { name: "diner.customer", arguments: {}, cursor: String(delivered.at(-1) ?? 0) },
       onNotification: async (method, frame) => {
-        await new Promise((resolve) => setTimeout(resolve, 1));
-        if (method === "notifications/events/event") delivered.push(Number(frame.cursor));
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 1);
+        });
+        if (method === "notifications/events/event") {
+          delivered.push(Number(frame.cursor));
+        }
       },
     });
   await expect(replay()).rejects.toThrow(/backlog/);

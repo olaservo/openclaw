@@ -7,7 +7,7 @@ import {
   identityHash,
   type ApplicationEvent,
 } from "./protocol.js";
-import type { LiveBinding, McpEventsService } from "./service.js";
+import type { LiveBinding, McpEventsRuntime } from "./service-runtime.js";
 import { SourceRevokedError, isAuthorityUnavailable } from "./source-authority.js";
 import type { McpEventsState, QueuedEvent } from "./state.js";
 
@@ -28,7 +28,7 @@ export class McpEventsIngress {
   private drainWork?: Promise<void>;
   private drainRetryMs = DRAIN_RETRY_MS;
 
-  constructor(private readonly service: McpEventsService) {}
+  constructor(private readonly service: McpEventsRuntime) {}
 
   async stop(): Promise<void> {
     for (const account of this.accounts.values()) {

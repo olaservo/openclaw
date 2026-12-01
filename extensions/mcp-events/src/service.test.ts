@@ -747,8 +747,11 @@ describe("MCP Events callback and subscription lifecycle", () => {
           await receive("notifications/events/event", event());
           await receive("notifications/events/heartbeat", { cursor: "cursor-2" });
           await new Promise<void>((resolve) => {
-            if (signal.aborted) resolve();
-            else signal.addEventListener("abort", () => resolve(), { once: true });
+            if (signal.aborted) {
+              resolve();
+            } else {
+              signal.addEventListener("abort", () => resolve(), { once: true });
+            }
           });
         },
       }),

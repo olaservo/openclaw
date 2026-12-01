@@ -1,36 +1,23 @@
 import { randomUUID } from "node:crypto";
-import { validateJsonSchemaValue } from "openclaw/plugin-sdk/json-schema-runtime";
 import { asOptionalRecord as record } from "openclaw/plugin-sdk/string-coerce-runtime";
 import { preflightCallbackOrigin, resolveMcpEventSourceOptions } from "./config.js";
+import { discoverEvent } from "./event-discovery.js";
 import { McpEventsIngress } from "./ingress.js";
 import {
   CALLBACK_PREFIX,
   CallbackError,
-  advertisesEvents,
   createSigningSecret,
-  parseEventCatalog,
   parsePollResult,
   parseOccurrence,
   isCursor,
   MAX_EVENT_BYTES,
   parseSubscriptionResult,
-  type DeliveryMode,
-  type EventDefinition,
 } from "./protocol.js";
-import {
-  McpEventsSourceAuthority,
-  SourceRevokedError,
-  isAuthorityUnavailable,
-  type SourceBinding,
-} from "./source-authority.js";
-import { createMcpEventsState, type McpEventsState, type SubscriptionBinding } from "./state.js";
-import type { EventSourceSnapshot, McpEventsDependencies } from "./types.js";
+import { McpEventsRuntime, type LiveBinding } from "./service-runtime.js";
+import { SourceRevokedError, isAuthorityUnavailable } from "./source-authority.js";
+import type { SubscriptionBinding } from "./state.js";
+import type { EventSourceSnapshot } from "./types.js";
 
-export type LiveBinding = SourceBinding & {
-  pending?: Promise<void>;
-  writes: Promise<void>;
-  streamController?: AbortController;
-};
 const REQUEST_TTL_MS = 60 * 60_000;
 const ROTATION_WINDOW_MS = 5 * 60_000;
 const MAX_CLEANUP_RETRIES = 8;
@@ -40,105 +27,14 @@ const MAX_POLL_EVENTS = 32;
 // SEP-3415 NotFound and Unsupported: the event type changed, so rediscover it and start again.
 const REDISCOVER_ERROR_CODES = new Set([-32023, -32026]);
 
-export class McpEventsService {
+export class McpEventsService extends McpEventsRuntime {
   readonly ingress = new McpEventsIngress(this);
-  readonly state: McpEventsState;
-  readonly authority: McpEventsSourceAuthority;
-  readonly bindings = new Map<string, LiveBinding>();
-  readonly signal: AbortSignal;
-  private readonly scheduled = new Map<
-    string,
-    ReturnType<McpEventsDependencies["scheduler"]["schedule"]>
-  >();
-  private readonly work = new Set<Promise<unknown>>();
   initialization: "restoring" | "reconciling" | "ready" = "restoring";
   private reconcileWork?: Promise<void>;
   private reconcileRequested = false;
   readonly unavailable = new Map<string, { source: EventSourceSnapshot; attempts: number }>();
   /** Consecutive NotFound/Unsupported poll replies per job; backs off the replacement's first poll. */
   private readonly rediscoveries = new Map<string, number>();
-
-  constructor(readonly deps: McpEventsDependencies) {
-    this.state = createMcpEventsState(deps.runtime);
-    this.authority = new McpEventsSourceAuthority(deps.prepareSource, this.assertService);
-    this.signal = deps.scheduler.signal;
-  }
-
-  get now() {
-    return this.deps.scheduler.now();
-  }
-  assertService = () => {
-    if (this.signal.aborted) {
-      throw new SourceRevokedError("MCP Events service stopped");
-    }
-  };
-  track<T>(promise: Promise<T>): Promise<T> {
-    this.work.add(promise);
-    void promise.finally(() => this.work.delete(promise)).catch(() => {});
-    return promise;
-  }
-  schedule(id: string, atMs: number, run: () => Promise<unknown>, earliest = false) {
-    if (this.signal.aborted) {
-      return;
-    }
-    this.scheduled.set(
-      id,
-      this.deps.scheduler.schedule({
-        id,
-        atMs,
-        mode: earliest ? "earliest" : "replace",
-        run: async () => {
-          this.scheduled.delete(id);
-          await this.track(run());
-        },
-      }),
-    );
-  }
-
-  private cancelScheduled(id: string) {
-    this.scheduled.get(id)?.cancel();
-    this.scheduled.delete(id);
-  }
-
-  /** Draft facts commit only after serialized storage; callbacks can verify during subscribe. */
-  mutate(
-    binding: LiveBinding,
-    update: (facts: SubscriptionBinding) => void,
-    assertCurrent = this.authority.guard(binding),
-  ) {
-    const write = binding.writes.then(async () => {
-      assertCurrent();
-      const next = { ...binding.facts };
-      update(next);
-      next.updatedAt = this.now;
-      await this.state.withCurrent({ assertCurrent }).register(next.bindingId, next);
-      // A committed update stays recorded even if authority was revoked after commit admission.
-      binding.facts = next;
-    });
-    binding.writes = write.catch(() => {});
-    return write;
-  }
-
-  /** SEP-3415 client preference: configured webhook, then outbound push, then poll. */
-  private deliveryFor(definition: EventDefinition): DeliveryMode | undefined {
-    const offered = definition.delivery ?? ["webhook"];
-    if (this.deps.config.callbackOrigin && offered.includes("webhook")) {
-      return "webhook";
-    }
-    if (offered.includes("push")) {
-      return "push";
-    }
-    return offered.includes("poll") ? "poll" : undefined;
-  }
-
-  /** A binding whose delivery no longer matches the configuration is replaced, not migrated. */
-  private isStale(facts: SubscriptionBinding): boolean {
-    const delivery = this.deliveryFor(facts.definition);
-    return facts.callbackUrl === undefined
-      ? delivery !== (facts.push ? "push" : "poll")
-      : delivery !== "webhook" ||
-          !facts.callbackUrl.startsWith(this.deps.config.callbackOrigin + CALLBACK_PREFIX);
-  }
 
   async start(): Promise<void> {
     if (this.deps.config.callbackOrigin) {
@@ -338,35 +234,7 @@ export class McpEventsService {
     const options = resolveMcpEventSourceOptions(snapshot.options);
     const source = await this.deps.prepareSource({ ...snapshot, serverName: options.serverName });
     try {
-      const discovered = await source.request("server/discover", {}, this.signal);
-      source.assertCurrent();
-      if (!advertisesEvents(discovered)) {
-        throw new Error("Configured MCP server does not advertise MCP 2.0 events");
-      }
-      let cursor: string | undefined;
-      const seen = new Set<string>();
-      let definition;
-      for (let page = 0; page < 100; page++) {
-        const catalog = parseEventCatalog(
-          await source.request("events/list", cursor ? { cursor } : {}, this.signal),
-        );
-        source.assertCurrent();
-        definition = catalog.events.find((event) => event.name === options.name);
-        if (definition || !catalog.nextCursor) {
-          break;
-        }
-        if (seen.has(catalog.nextCursor)) {
-          throw new Error("MCP event catalog cursor repeated");
-        }
-        seen.add(catalog.nextCursor);
-        cursor = catalog.nextCursor;
-      }
-      if (
-        !definition ||
-        !validateJsonSchemaValue({ schema: definition.inputSchema, value: options.arguments }).ok
-      ) {
-        throw new Error("MCP event or subscription arguments are unavailable");
-      }
+      const definition = await discoverEvent(source, options, this.signal);
       const delivery = this.deliveryFor(definition);
       if (!delivery) {
         throw new Error(

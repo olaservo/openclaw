@@ -1,0 +1,3 @@
+# The stacked MCP Events polling and push suites exercise durable replay, transport
+# backpressure, invalid events, subscription recovery, and Gateway automation delivery.
+104
