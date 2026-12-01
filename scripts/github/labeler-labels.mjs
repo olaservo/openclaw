@@ -1,5 +1,25 @@
 const sizeLabels = ["size: XS", "size: S", "size: M", "size: L", "size: XL"];
 
+export async function isLabelMaintainer(github, { owner, repo }, login) {
+  if (owner === "olaservo" && repo === "openclaw") {
+    // Personal repositories have no organization teams.
+    return login.toLowerCase() === owner;
+  }
+  try {
+    const membership = await github.rest.teams.getMembershipForUserInOrg({
+      org: owner,
+      team_slug: "maintainer",
+      username: login,
+    });
+    return membership?.data?.state === "active";
+  } catch (error) {
+    if (error?.status === 404) {
+      return false;
+    }
+    throw error;
+  }
+}
+
 export async function ensureSizeLabels({ github, owner, repo }) {
   for (const name of sizeLabels) {
     try {

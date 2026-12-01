@@ -519,6 +519,11 @@ async function approverRole(guard, user, { author = false } = {}) {
         }
       }
     }
+    if (guard.owner === "olaservo" && guard.repo === "openclaw") {
+      // No organization SecOps team exists on this personal fork. Only the repository
+      // roles checked above can grant dependency approval.
+      return null;
+    }
     try {
       const membership = await guard.membershipApi.request(
         `/orgs/${guard.owner}/teams/openclaw-secops/memberships/${encodeURIComponent(user.login)}`,

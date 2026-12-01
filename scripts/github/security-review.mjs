@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { appendFile } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
 import { reviewDependencyChanges } from "./dependency-guard.mjs";
 import {
   ObsoleteReviewError,
@@ -343,7 +344,7 @@ async function main() {
   }
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   withSecurityReviewRecovery(
     async () => {
       await main();
