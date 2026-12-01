@@ -719,9 +719,10 @@ describe("MCP Events callback and subscription lifecycle", () => {
       };
       current = new McpEventsService(deps);
       await current.start();
-      await vi.waitFor(async () =>
-        expect((await bindings().entries())[0]?.value.cursor).toBe("after"),
-      );
+      const [binding] = current.bindings.values();
+      expect(binding).toBeDefined();
+      await binding!.pending;
+      expect((await bindings().entries())[0]?.value.cursor).toBe("after");
       expect(skippedCursor).toBe("skip");
       expect((await pending()).map((row) => row.payload.eventId)).toEqual(["good"]);
       await runSchedule("drain");
