@@ -5,6 +5,7 @@ import { preflightCallbackOrigin, resolveMcpEventSourceOptions } from "./config.
 import { McpEventsIngress } from "./ingress.js";
 import {
   CALLBACK_PREFIX,
+  CallbackError,
   advertisesEvents,
   createSigningSecret,
   parseEventCatalog,
@@ -616,10 +617,23 @@ export class McpEventsService {
             throw new Error("Invalid MCP Events stream cursor");
           }
           if (method === "notifications/events/event") {
-            if (Buffer.byteLength(JSON.stringify(frame)) > MAX_EVENT_BYTES) {
-              throw new Error("MCP Events stream occurrence too large");
+            let event;
+            try {
+              if (Buffer.byteLength(JSON.stringify(frame)) > MAX_EVENT_BYTES) {
+                throw new CallbackError(400, "MCP Events stream occurrence too large");
+              }
+              event = parseOccurrence(frame, definition, cursor);
+            } catch (error) {
+              if (!(error instanceof CallbackError)) {
+                throw error;
+              }
+              this.deps.logger.warn("mcp-events: skipped an invalid pushed occurrence");
             }
-            await this.ingress.admit(binding, [parseOccurrence(frame, definition, cursor)]);
+            // Permanently invalid input can advance the cursor. Queue and storage
+            // failures must reconnect at the previous checkpoint.
+            if (event) {
+              await this.ingress.admit(binding, [event]);
+            }
             this.rediscoveries.delete(binding.facts.jobId);
           }
           const gap =

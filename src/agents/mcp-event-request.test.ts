@@ -160,6 +160,46 @@ it("delivers correlated stream notifications in order before completing", async 
   );
 });
 
+it("drains a bounded prefix of a replay burst, then resumes at its last delivered cursor", async () => {
+  const ids = Array.from({ length: 48 }, (_, i) => i + 1);
+  const delivered: number[] = [];
+  mocks.fetch.mockImplementation(async (_url, init) => {
+    const { id, params } = readRequest(init);
+    const meta = { "io.modelcontextprotocol/subscriptionId": id };
+    const notification = (kind: string, fields: Record<string, unknown>) => ({
+      jsonrpc: "2.0",
+      method: "notifications/events/" + kind,
+      params: { ...fields, _meta: meta },
+    });
+    const frames = [
+      notification("active", { heartbeatMs: 15000, cursor: params.cursor }),
+      ...ids.slice(Number(params.cursor)).map((n) => notification("event", { cursor: String(n) })),
+      { jsonrpc: "2.0", id, result: { resultType: "complete", _meta: meta } },
+    ];
+    return new Response(
+      frames.map((frame) => "event: message\ndata: " + JSON.stringify(frame) + "\n\n").join(""),
+      {
+        headers: { "content-type": "text/event-stream" },
+      },
+    );
+  });
+  const replay = () =>
+    request({
+      method: "events/stream",
+      signal: AbortSignal.timeout(5000),
+      params: { name: "diner.customer", arguments: {}, cursor: String(delivered.at(-1) ?? 0) },
+      onNotification: async (method, frame) => {
+        await new Promise((resolve) => setTimeout(resolve, 1));
+        if (method === "notifications/events/event") delivered.push(Number(frame.cursor));
+      },
+    });
+  await expect(replay()).rejects.toThrow(/backlog/);
+  expect(delivered.length).toBeGreaterThan(0);
+  expect(delivered.length).toBeLessThan(ids.length);
+  await replay();
+  expect(delivered).toEqual(ids);
+});
+
 it.each(["DNS", "response", "OAuth"] as const)("rejects revocation at %s", async (stage) => {
   let current = true;
   function revoke<T>(value: T) {

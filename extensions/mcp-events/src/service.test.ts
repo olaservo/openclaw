@@ -698,6 +698,40 @@ describe("MCP Events callback and subscription lifecycle", () => {
     expect(await pending()).toHaveLength(0);
   });
 
+  it.each(["schema", "size"])(
+    "checkpoints a rejected %s occurrence and admits the next push",
+    async (kind) => {
+      offered = ["push"];
+      const prepare = deps.prepareSource;
+      let skippedCursor: string | null | undefined;
+      deps = {
+        ...deps,
+        prepareSource: async (input) => ({
+          ...(await prepare(input)),
+          stream: async (_params, _signal, receive) => {
+            await receive("notifications/events/active", { cursor: "before", truncated: false });
+            const data = { text: kind === "size" ? "x".repeat(262145) : 42 };
+            await receive("notifications/events/event", { ...event("bad"), cursor: "skip", data });
+            skippedCursor = (await bindings().entries())[0]?.value.cursor;
+            await receive("notifications/events/event", { ...event("good"), cursor: "after" });
+          },
+        }),
+      };
+      current = new McpEventsService(deps);
+      await current.start();
+      await vi.waitFor(async () =>
+        expect((await bindings().entries())[0]?.value.cursor).toBe("after"),
+      );
+      expect(skippedCursor).toBe("skip");
+      expect((await pending()).map((row) => row.payload.eventId)).toEqual(["good"]);
+      await runSchedule("drain");
+      expect(deps.cron.runEvent).toHaveBeenCalledWith(
+        "authored-job",
+        expect.objectContaining({ eventId: "good" }),
+      );
+    },
+  );
+
   it("queues a pushed occurrence before checkpointing and resumes the stream on restart", async () => {
     const prepare = deps.prepareSource;
     const requests: unknown[] = [];

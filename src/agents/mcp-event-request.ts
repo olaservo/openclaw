@@ -107,6 +107,7 @@ export async function requestMcpEvent(params: {
   let idleMs = config.requestTimeoutMs;
   let active = false;
   let queued = 0;
+  let drainingBacklog = false;
   let deliveries = Promise.resolve();
   const armWatchdog = () => {
     clearTimeout(timer);
@@ -115,6 +116,9 @@ export async function requestMcpEvent(params: {
   };
   const callbacks = {
     onmessage: (message: JSONRPCMessage) => {
+      if (drainingBacklog) {
+        return;
+      }
       if (stream && !("id" in message) && "method" in message) {
         const frame = message.params;
         if (
@@ -134,12 +138,19 @@ export async function requestMcpEvent(params: {
           active = true;
           idleMs = Math.min(2_147_483_647, heartbeat * 3);
         }
-        if (!active || ++queued > 32) {
-          watchdog.abort(
-            new Error("MCP Events stream is out of sequence or exceeded its backlog."),
-          );
+        if (!active) {
+          watchdog.abort(new Error("MCP Events stream is out of sequence."));
           return;
         }
+        if (queued >= 32) {
+          // Close the transport, then join the accepted prefix in finally. The next
+          // request resumes after its durable writes. External cancellation still applies.
+          drainingBacklog = true;
+          clearTimeout(timer);
+          response.reject(new Error("MCP Events stream exceeded its backlog."));
+          return;
+        }
+        queued++;
         armWatchdog();
         deliveries = deliveries.then(async () => {
           assertCurrent();
