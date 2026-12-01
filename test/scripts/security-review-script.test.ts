@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { useAutoCleanupTempDirTracker } from "../helpers/temp-dir.js";
 
@@ -133,7 +134,7 @@ function evaluate(
     process.execPath,
     [
       "--import",
-      path.resolve("test/fixtures/github-guard-fetch.mjs"),
+      pathToFileURL(path.resolve("test/fixtures/github-guard-fetch.mjs")).href,
       path.resolve("scripts/github/security-review.mjs"),
     ],
     {

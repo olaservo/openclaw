@@ -77,7 +77,7 @@ function labelFixture(labelNames: string[], addError?: Error, execute = executeS
     withEnvAsync({ GITHUB_WORKSPACE: process.cwd() }, () =>
       execute(context, core, github, require),
     );
-  return { run, labels, issues, teams, core, files, pulls, github };
+  return { run, labels, issues, teams, core, files, pulls, github, context };
 }
 
 const areaLabels = (count: number) => Array.from({ length: count }, (_, index) => `area: ${index}`);
@@ -112,6 +112,15 @@ it.each([executeMaintainerLabel, executeIssueMaintainerLabel])(
     expect(fixture.core.warning).not.toHaveBeenCalled();
   },
 );
+
+it.each(["olaservo", "contributor"])("labels the personal fork owner only (%s)", async (login) => {
+  const fixture = labelFixture([], undefined, executeMaintainerLabel);
+  fixture.context.repo.owner = "olaservo";
+  fixture.context.payload.pull_request.user.login = login;
+  await fixture.run();
+  expect(fixture.labels.has("maintainer")).toBe(login === "olaservo");
+  expect(fixture.teams.getMembershipForUserInOrg).not.toHaveBeenCalled();
+});
 
 it.each<[number, string]>([
   [0, "size: XS"],

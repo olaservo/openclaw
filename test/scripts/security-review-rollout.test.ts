@@ -3,6 +3,7 @@ import { copyFileSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { stringify } from "yaml";
+import { securityReviewRollout } from "../../scripts/github/security-review-rollout.mjs";
 import { useAutoCleanupTempDirTracker } from "../helpers/temp-dir.js";
 
 const tempDirs = useAutoCleanupTempDirTracker(afterEach);
@@ -160,4 +161,15 @@ it.each<Options>([
 it("does not convert a GitHub comparison error into an exemption", () => {
   const result = evaluate({ apiError: "comparison" });
   expect(result).toMatchObject({ status: 1, error: "GitHub unavailable" });
+});
+
+it("enforces security review on the personal fork without reading an upstream rollout PR", async () => {
+  const api = {
+    request: () => {
+      throw new Error("unexpected rollout request");
+    },
+  };
+  await expect(
+    securityReviewRollout({ api, owner: "olaservo", repo: "openclaw", pullRequest }),
+  ).resolves.toEqual({ mode: "enforced" });
 });

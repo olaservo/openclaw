@@ -50,6 +50,7 @@ jobs:
           sparse-checkout-cone-mode: false
       - uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3
         id: app-token
+        if: github.repository != 'olaservo/openclaw'
         continue-on-error: true
         with:
           app-id: "2729701"
@@ -74,13 +75,13 @@ jobs:
         if: ${{ github.event.action != 'edited' || github.event.changes.base }}
         with:
           configuration-path: .github/labeler.yml
-          repo-token: ${{ steps.app-token.outputs.token || steps.app-token-fallback.outputs.token }}
+          repo-token: ${{ github.repository == 'olaservo/openclaw' && github.token || steps.app-token.outputs.token || steps.app-token-fallback.outputs.token }}
           sync-labels: true
       - name: Apply PR size label
         if: ${{ github.event.action != 'edited' || github.event.changes.base }}
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         with:
-          github-token: ${{ steps.app-token.outputs.token || steps.app-token-fallback.outputs.token }}
+          github-token: ${{ github.repository == 'olaservo/openclaw' && github.token || steps.app-token.outputs.token || steps.app-token-fallback.outputs.token }}
           script: |
             const pullRequest = context.payload.pull_request;
             if (!pullRequest) {
@@ -120,31 +121,19 @@ jobs:
         if: ${{ github.event.action != 'edited' }}
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         with:
-          github-token: ${{ steps.app-token.outputs.token || steps.app-token-fallback.outputs.token }}
+          github-token: ${{ github.repository == 'olaservo/openclaw' && github.token || steps.app-token.outputs.token || steps.app-token-fallback.outputs.token }}
           script: |
             const login = context.payload.pull_request?.user?.login;
             if (!login) {
               return;
             }
-            let isMaintainer = false;
-            try {
-              const membership = await github.rest.teams.getMembershipForUserInOrg({
-                org: context.repo.owner,
-                team_slug: "maintainer",
-                username: login,
-              });
-              isMaintainer = membership?.data?.state === "active";
-            } catch (error) {
-              if (error?.status !== 404) {
-                throw error;
-              }
-            }
+            const { pathToFileURL } = require("node:url");
+            const { addLabelsWithinCap, isLabelMaintainer } = await import(
+              pathToFileURL(`${process.env.GITHUB_WORKSPACE}/scripts/github/labeler-labels.mjs`).href
+            );
+            const isMaintainer = await isLabelMaintainer(github, context.repo, login);
 
             if (isMaintainer) {
-              const { pathToFileURL } = require("node:url");
-              const { addLabelsWithinCap } = await import(
-                pathToFileURL(`${process.env.GITHUB_WORKSPACE}/scripts/github/labeler-labels.mjs`).href
-              );
               await addLabelsWithinCap({
                 github,
                 core,
@@ -159,7 +148,7 @@ jobs:
         if: ${{ github.event.action != 'edited' || github.event.changes.title }}
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         with:
-          github-token: ${{ steps.app-token.outputs.token || steps.app-token-fallback.outputs.token }}
+          github-token: ${{ github.repository == 'olaservo/openclaw' && github.token || steps.app-token.outputs.token || steps.app-token-fallback.outputs.token }}
           script: |
             const pullRequest = context.payload.pull_request;
             if (!pullRequest) {
@@ -219,7 +208,7 @@ jobs:
         if: ${{ github.event.action != 'edited' }}
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         with:
-          github-token: ${{ steps.app-token.outputs.token || steps.app-token-fallback.outputs.token }}
+          github-token: ${{ github.repository == 'olaservo/openclaw' && github.token || steps.app-token.outputs.token || steps.app-token-fallback.outputs.token }}
           script: |
             const pullRequest = context.payload.pull_request;
             if (!pullRequest) {
@@ -313,19 +302,11 @@ jobs:
                 return true;
               }
 
-              let isMaintainer = false;
-              try {
-                const membership = await github.rest.teams.getMembershipForUserInOrg({
-                  org: context.repo.owner,
-                  team_slug: "maintainer",
-                  username: authorLogin,
-                });
-                isMaintainer = membership?.data?.state === "active";
-              } catch (error) {
-                if (error?.status !== 404) {
-                  throw error;
-                }
-              }
+              const { pathToFileURL } = require("node:url");
+              const { isLabelMaintainer } = await import(
+                pathToFileURL(`${process.env.GITHUB_WORKSPACE}/scripts/github/labeler-labels.mjs`).href
+              );
+              const isMaintainer = await isLabelMaintainer(github, context.repo, authorLogin);
 
               if (isMaintainer) {
                 return true;
@@ -437,6 +418,7 @@ jobs:
           sparse-checkout-cone-mode: false
       - uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3
         id: app-token
+        if: github.repository != 'olaservo/openclaw'
         continue-on-error: true
         with:
           app-id: "2729701"
@@ -458,7 +440,7 @@ jobs:
       - name: Backfill PR labels
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         with:
-          github-token: ${{ steps.app-token.outputs.token || steps.app-token-fallback.outputs.token }}
+          github-token: ${{ github.repository == 'olaservo/openclaw' && github.token || steps.app-token.outputs.token || steps.app-token-fallback.outputs.token }}
           script: |
             const owner = context.repo.owner;
             const repo = context.repo.repo;
@@ -473,7 +455,7 @@ jobs:
             const maxCount = processAll ? Number.POSITIVE_INFINITY : Math.max(1, maxPrs);
 
             const { pathToFileURL } = require("node:url");
-            const { addLabelsWithinCap, ensureSizeLabels, applySizeLabel } = await import(
+            const { addLabelsWithinCap, ensureSizeLabels, applySizeLabel, isLabelMaintainer } = await import(
               pathToFileURL(`${process.env.GITHUB_WORKSPACE}/scripts/github/labeler-labels.mjs`).href
             );
 
@@ -501,19 +483,7 @@ jobs:
                 return maintainerCache.get(login);
               }
 
-              let isMaintainer = false;
-              try {
-                const membership = await github.rest.teams.getMembershipForUserInOrg({
-                  org: owner,
-                  team_slug: "maintainer",
-                  username: login,
-                });
-                isMaintainer = membership?.data?.state === "active";
-              } catch (error) {
-                if (error?.status !== 404) {
-                  throw error;
-                }
-              }
+              const isMaintainer = await isLabelMaintainer(github, context.repo, login);
 
               const label = isMaintainer ? "maintainer" : null;
               maintainerCache.set(login, label);
@@ -670,6 +640,7 @@ jobs:
           sparse-checkout-cone-mode: false
       - uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3
         id: app-token
+        if: github.repository != 'olaservo/openclaw'
         continue-on-error: true
         with:
           app-id: "2729701"
@@ -687,31 +658,19 @@ jobs:
       - name: Apply maintainer label
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         with:
-          github-token: ${{ steps.app-token.outputs.token || steps.app-token-fallback.outputs.token }}
+          github-token: ${{ github.repository == 'olaservo/openclaw' && github.token || steps.app-token.outputs.token || steps.app-token-fallback.outputs.token }}
           script: |
             const login = context.payload.issue?.user?.login;
             if (!login) {
               return;
             }
-            let isMaintainer = false;
-            try {
-              const membership = await github.rest.teams.getMembershipForUserInOrg({
-                org: context.repo.owner,
-                team_slug: "maintainer",
-                username: login,
-              });
-              isMaintainer = membership?.data?.state === "active";
-            } catch (error) {
-              if (error?.status !== 404) {
-                throw error;
-              }
-            }
+            const { pathToFileURL } = require("node:url");
+            const { addLabelsWithinCap, isLabelMaintainer } = await import(
+              pathToFileURL(`${process.env.GITHUB_WORKSPACE}/scripts/github/labeler-labels.mjs`).href
+            );
+            const isMaintainer = await isLabelMaintainer(github, context.repo, login);
 
             if (isMaintainer) {
-              const { pathToFileURL } = require("node:url");
-              const { addLabelsWithinCap } = await import(
-                pathToFileURL(`${process.env.GITHUB_WORKSPACE}/scripts/github/labeler-labels.mjs`).href
-              );
               await addLabelsWithinCap({
                 github,
                 core,
@@ -725,7 +684,7 @@ jobs:
       - name: Apply beta-blocker title label
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         with:
-          github-token: ${{ steps.app-token.outputs.token || steps.app-token-fallback.outputs.token }}
+          github-token: ${{ github.repository == 'olaservo/openclaw' && github.token || steps.app-token.outputs.token || steps.app-token-fallback.outputs.token }}
           script: |
             const issue = context.payload.issue;
             if (!issue || issue.pull_request) {

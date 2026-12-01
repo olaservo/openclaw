@@ -26,7 +26,8 @@ function sha(value, name) {
 /** @returns {Promise<{ mode: "inactive" | "grandfathered" | "enforced" }>} */
 export async function securityReviewRollout({ api, owner, repo, pullRequest }) {
   const { rolloutPullRequest } = loadSecurityReviewPolicy();
-  if (rolloutPullRequest === undefined) {
+  // The personal fork enforces review from its first PR. The rollout number belongs to upstream.
+  if (rolloutPullRequest === undefined || (owner === "olaservo" && repo === "openclaw")) {
     return { mode: "enforced" };
   }
   const rollout = await api.request(`/repos/${owner}/${repo}/pulls/${rolloutPullRequest}`);
