@@ -19,7 +19,7 @@ export const MAX_EVENT_BYTES = 256 * 1024;
 export const CALLBACK_PREFIX = "/plugins/mcp-events/callback/";
 const MAX_CLOCK_SKEW_MS = 5 * 60_000;
 
-export type DeliveryMode = "webhook" | "poll";
+export type DeliveryMode = "webhook" | "push" | "poll";
 export type EventDefinition = {
   name: string;
   description?: string;
@@ -200,12 +200,12 @@ export function parseCallback(
   return { kind: "event", event: parseOccurrence(value, definition, value.cursor) };
 }
 
-function isCursor(value: unknown): value is string {
+export function isCursor(value: unknown): value is string {
   return boundedString(value, 16 * 1024);
 }
 
 /** One EventOccurrence, shared by webhook bodies and poll results. */
-function parseOccurrence(
+export function parseOccurrence(
   value: Record<string, unknown>,
   definition: EventDefinition,
   cursor: string | null,
@@ -346,7 +346,9 @@ export function parseEventCatalog(value: unknown): {
       throw new Error("Invalid MCP event definition");
     }
     const offered: unknown[] = event.delivery;
-    const delivery = (["webhook", "poll"] as const).filter((mode) => offered.includes(mode));
+    const delivery = (["webhook", "push", "poll"] as const).filter((mode) =>
+      offered.includes(mode),
+    );
     if (delivery.length === 0) {
       continue;
     }

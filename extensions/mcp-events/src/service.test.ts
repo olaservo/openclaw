@@ -321,6 +321,7 @@ describe("MCP Events callback and subscription lifecycle", () => {
   afterEach(async () => {
     await current?.stop();
     current = undefined;
+    await state.closeOpenClawStateDatabaseAsync();
     state.closeOpenClawStateDatabaseForTest();
     vi.unstubAllEnvs();
     await rm(directory, { recursive: true, force: true });
@@ -695,6 +696,41 @@ describe("MCP Events callback and subscription lifecycle", () => {
     await expectEvent(410);
     expect(unsubscribed).toHaveLength(1);
     expect(await pending()).toHaveLength(0);
+  });
+
+  it("queues a pushed occurrence before checkpointing and resumes the stream on restart", async () => {
+    const prepare = deps.prepareSource;
+    const requests: unknown[] = [];
+    offered = ["push", "poll"];
+    deps = {
+      ...deps,
+      prepareSource: async (input) => ({
+        ...(await prepare(input)),
+        stream: async (params, signal, receive) => {
+          requests.push(params.cursor);
+          await receive("notifications/events/active", { cursor: params.cursor, truncated: false });
+          await receive("notifications/events/event", event());
+          await receive("notifications/events/heartbeat", { cursor: "cursor-2" });
+          await new Promise<void>((resolve) => {
+            if (signal.aborted) resolve();
+            else signal.addEventListener("abort", () => resolve(), { once: true });
+          });
+        },
+      }),
+    };
+    current = new McpEventsService(deps);
+    await current.start();
+    await vi.waitFor(async () =>
+      expect((await bindings().entries())[0]?.value.cursor).toBe("cursor-2"),
+    );
+    expect(await pending()).toHaveLength(1);
+    expect(diagnostics()).toMatchObject([{ delivery: "push", status: "active" }]);
+    await current.stop();
+    deps = { ...deps, scheduler: createScheduler() };
+    current = new McpEventsService(deps);
+    await current.start();
+    await vi.waitFor(() => expect(requests).toEqual([null, "cursor-2"]));
+    expect(polled).toEqual([]);
   });
 
   it("polls without a callback, honoring hasMore and nextPollMs, and resumes its cursor after restart", async () => {

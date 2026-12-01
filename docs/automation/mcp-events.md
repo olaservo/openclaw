@@ -1,6 +1,6 @@
 ---
 doc-schema-version: 1
-summary: "Subscribe to MCP events and run existing Automations from signed webhooks or polling"
+summary: "Subscribe to MCP events and run existing Automations from signed webhooks, push streams, or polling"
 read_when:
   - Connecting an MCP event source to an automation
   - Configuring or troubleshooting signed MCP Events callbacks
@@ -10,7 +10,7 @@ title: "MCP Events"
 ---
 
 MCP Events connects a remote MCP server to [Automations](/automation/cron-jobs).
-The MCP server filters changes and either sends signed webhooks or answers polls.
+The MCP server filters changes and sends signed webhooks, streams events, or answers polls.
 OpenClaw durably accepts each event and runs the automation's existing
 instructions, tool policy, delivery, and history, once per event. Events do not
 introduce another scheduler or require an MCP App view to remain open.
@@ -30,7 +30,7 @@ It also implements poll delivery (`events/poll`) from the MCP
 extension entry or the earlier top-level `events` capability are accepted.
 
 This is a versioned integration, not a claim of support for every Events feature.
-Push streams (`events/stream`) and the `gap` and `terminated` webhook
+The `gap` and `terminated` webhook
 notifications are not implemented.
 
 ## Choose a delivery mode
@@ -40,6 +40,7 @@ when it creates the subscription:
 
 - **Webhook**, when `callbackOrigin` is configured and the event offers webhook.
   Lowest latency, but the server must reach a public HTTPS route to the Gateway.
+- **Push**, when webhook was not selected and the server offers push. The Gateway opens an outbound `events/stream` request, queues arriving events, and reconnects with its stored cursor. Heartbeats advance the cursor during quiet periods.
 - **Poll**, otherwise, when the event offers poll. No public route is needed: the
   Gateway calls the server. Latency is the server's recommended poll interval.
 
@@ -142,7 +143,7 @@ bearer tokens or webhook signing secrets in the automation's instructions.
 ## Create an event automation
 
 The plugin exposes the `mcp_events` discovery tool, which lists one page of
-webhook and poll events and their argument schemas for a configured `serverName`. It does
+webhook, push, and poll events and their argument schemas for a configured `serverName`. It does
 not create a separate subscription or scheduling system. The same catalog is
 available in the Automation editor.
 

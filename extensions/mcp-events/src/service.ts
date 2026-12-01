@@ -9,6 +9,9 @@ import {
   createSigningSecret,
   parseEventCatalog,
   parsePollResult,
+  parseOccurrence,
+  isCursor,
+  MAX_EVENT_BYTES,
   parseSubscriptionResult,
   type DeliveryMode,
   type EventDefinition,
@@ -25,6 +28,7 @@ import type { EventSourceSnapshot, McpEventsDependencies } from "./types.js";
 export type LiveBinding = SourceBinding & {
   pending?: Promise<void>;
   writes: Promise<void>;
+  streamController?: AbortController;
 };
 const REQUEST_TTL_MS = 60 * 60_000;
 const ROTATION_WINDOW_MS = 5 * 60_000;
@@ -114,11 +118,14 @@ export class McpEventsService {
     return write;
   }
 
-  /** SEP-3415 client preference: webhook when a callback is configured and offered, else poll. */
+  /** SEP-3415 client preference: configured webhook, then outbound push, then poll. */
   private deliveryFor(definition: EventDefinition): DeliveryMode | undefined {
     const offered = definition.delivery ?? ["webhook"];
     if (this.deps.config.callbackOrigin && offered.includes("webhook")) {
       return "webhook";
+    }
+    if (offered.includes("push")) {
+      return "push";
     }
     return offered.includes("poll") ? "poll" : undefined;
   }
@@ -127,7 +134,7 @@ export class McpEventsService {
   private isStale(facts: SubscriptionBinding): boolean {
     const delivery = this.deliveryFor(facts.definition);
     return facts.callbackUrl === undefined
-      ? delivery !== "poll"
+      ? delivery !== (facts.push ? "push" : "poll")
       : delivery !== "webhook" ||
           !facts.callbackUrl.startsWith(this.deps.config.callbackOrigin + CALLBACK_PREFIX);
   }
@@ -249,7 +256,10 @@ export class McpEventsService {
           continue;
         }
         if (binding.facts.nextAttemptAt <= this.now) {
-          started.push(this.begin(binding, this.renew.bind(this, binding)));
+          const operation = this.begin(binding, this.renew.bind(this, binding));
+          if (!binding.facts.push) {
+            started.push(operation);
+          }
         } else {
           this.armRefresh(binding);
         }
@@ -308,12 +318,18 @@ export class McpEventsService {
   private armRefresh(binding: LiveBinding, atMs = binding.facts.nextAttemptAt) {
     this.schedule("refresh:" + binding.facts.bindingId, atMs, async () => {
       if (binding.live && !binding.pending) {
-        await this.begin(binding, this.renew.bind(this, binding));
+        const operation = this.begin(binding, this.renew.bind(this, binding));
+        if (!binding.facts.push) {
+          await operation;
+        }
       }
     });
   }
 
   private renew(binding: LiveBinding) {
+    if (binding.facts.push) {
+      return this.stream(binding);
+    }
     return binding.facts.callbackUrl === undefined ? this.poll(binding) : this.refresh(binding);
   }
 
@@ -359,7 +375,7 @@ export class McpEventsService {
       // A server that lists the event but keeps refusing its poll must not cause a rebind loop.
       const rediscovered = this.rediscoveries.get(snapshot.jobId) ?? 0;
       const rediscoveryDelay =
-        delivery === "poll" && rediscovered > 0
+        delivery !== "webhook" && rediscovered > 0
           ? Math.min(300_000, 1_000 * 2 ** Math.min(rediscovered, 8))
           : 0;
       this.assertService();
@@ -375,6 +391,7 @@ export class McpEventsService {
         principalId: source.principalId,
         arguments: options.arguments,
         definition,
+        ...(delivery === "push" ? { push: true as const } : {}),
         ...(delivery === "webhook"
           ? {
               callbackUrl: this.deps.config.callbackOrigin + CALLBACK_PREFIX + bindingId,
@@ -559,11 +576,96 @@ export class McpEventsService {
     }
   }
 
+  private async stream(binding: LiveBinding) {
+    const controller = new AbortController();
+    binding.streamController = controller;
+    let retryAt: number | undefined;
+    try {
+      await this.authority.refresh(binding);
+      const source = binding.source!;
+      if (!source.stream) {
+        throw new Error("MCP Events streaming is unavailable.");
+      }
+      const { definition } = binding.facts;
+      await source.stream(
+        { name: definition.name, arguments: binding.facts.arguments, cursor: binding.facts.cursor },
+        AbortSignal.any([this.signal, controller.signal]),
+        async (method, frame) => {
+          this.authority.guard(binding)();
+          if (method === "notifications/events/terminated") {
+            const jobId = binding.facts.jobId;
+            this.rediscoveries.set(jobId, (this.rediscoveries.get(jobId) ?? 0) + 1);
+            await this.revoke(binding, "source_unavailable");
+            return;
+          }
+          if (method === "notifications/events/error") {
+            this.deps.logger.warn("mcp-events: server reported a recoverable stream error");
+            return;
+          }
+          if (
+            ![
+              "notifications/events/active",
+              "notifications/events/heartbeat",
+              "notifications/events/event",
+            ].includes(method)
+          ) {
+            return;
+          }
+          const cursor = frame.cursor ?? null;
+          if (cursor !== null && !isCursor(cursor)) {
+            throw new Error("Invalid MCP Events stream cursor");
+          }
+          if (method === "notifications/events/event") {
+            if (Buffer.byteLength(JSON.stringify(frame)) > MAX_EVENT_BYTES) {
+              throw new Error("MCP Events stream occurrence too large");
+            }
+            await this.ingress.admit(binding, [parseOccurrence(frame, definition, cursor)]);
+            this.rediscoveries.delete(binding.facts.jobId);
+          }
+          const gap =
+            method === "notifications/events/active" && cursor !== null && frame.truncated === true;
+          if (
+            binding.facts.status !== "active" ||
+            binding.facts.cursor !== cursor ||
+            gap ||
+            binding.facts.failures
+          ) {
+            await this.mutate(binding, (facts) => {
+              facts.cursor = cursor;
+              facts.cursorRevision++;
+              facts.truncated ||= gap;
+              facts.status = "active";
+              facts.failures = 0;
+              delete facts.lastError;
+              facts.nextAttemptAt = this.now;
+            });
+          }
+        },
+      );
+    } catch (error) {
+      const code = record(error)?.code;
+      if (typeof code === "number" && REDISCOVER_ERROR_CODES.has(code) && binding.live) {
+        const jobId = binding.facts.jobId;
+        this.rediscoveries.set(jobId, (this.rediscoveries.get(jobId) ?? 0) + 1);
+        await this.revoke(binding, "source_unavailable");
+        return;
+      }
+      await this.recordFailure(binding, error, "stream_failed", (atMs) => {
+        retryAt = atMs;
+      });
+    } finally {
+      delete binding.streamController;
+      if (binding.live && !this.signal.aborted) {
+        this.armRefresh(binding, (retryAt ?? this.now + 1000) + Math.floor(Math.random() * 500));
+      }
+    }
+  }
+
   /** Revokes a binding that lost authority; otherwise schedules a bounded retry and records it. */
   private async recordFailure(
     binding: LiveBinding,
     error: unknown,
-    lastError: "subscribe_failed" | "poll_failed",
+    lastError: "subscribe_failed" | "poll_failed" | "stream_failed",
     retryAt: (atMs: number) => void,
   ) {
     if (!binding.live || this.signal.aborted) {
@@ -610,6 +712,7 @@ export class McpEventsService {
     }
     // Invalidate local authority before persistence, remote cleanup, or any other await.
     binding.live = false;
+    binding.streamController?.abort();
     this.cancelScheduled("refresh:" + binding.facts.bindingId);
     let retryAt = this.now;
     try {

@@ -35,7 +35,7 @@ export function getMcpEventsDiagnostics(service: McpEventsService) {
       sourceIdentity: facts.sourceIdentity,
       serverName: facts.serverName,
       name: facts.definition.name,
-      delivery: facts.callbackUrl === undefined ? "poll" : "webhook",
+      delivery: facts.push ? "push" : facts.callbackUrl === undefined ? "poll" : "webhook",
       profile: facts.callbackUrl === undefined ? MCP_EVENTS_POLL_PROFILE : MCP_EVENTS_PROFILE,
       status: !live
         ? "revoked"

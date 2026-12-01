@@ -422,6 +422,11 @@ export type OpenClawPluginServiceContext = {
         params: Record<string, unknown>,
         signal: AbortSignal,
       ) => Promise<unknown>;
+      stream?: (
+        params: Record<string, unknown>,
+        signal: AbortSignal,
+        onNotification: (method: string, params: Record<string, unknown>) => Promise<void>,
+      ) => Promise<unknown>;
       /** Close subscribe admission and clean up this handle’s captured webhook identity. */
       unsubscribe: (signal: AbortSignal) => Promise<unknown>;
       dispose: () => void;

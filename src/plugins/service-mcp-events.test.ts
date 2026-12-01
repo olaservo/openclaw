@@ -396,6 +396,23 @@ it("retains exact cleanup across benign refresh, removal, and connector config r
   expect(mocks.request.mock.lastCall?.[0].params?.delivery).not.toHaveProperty("secret");
   await expect(prepared.unsubscribe(signal)).rejects.toThrow("no captured");
 });
+it("opens a push stream only for the prepared source and its arguments", async () => {
+  const prepared = await prepare();
+  const params = { name: subscription.name, arguments: subscription.arguments, cursor: null };
+  const receive = vi.fn();
+  await prepared.stream!(params, signal, receive);
+  expect(mocks.request.mock.lastCall?.[0]).toMatchObject({
+    method: "events/stream",
+    params,
+    signal,
+    onNotification: receive,
+  });
+  await expect(
+    prepared.stream!({ ...params, name: "other.event" }, signal, receive),
+  ).rejects.toThrow("persisted source");
+  expect(mocks.request).toHaveBeenCalledOnce();
+});
+
 it("polls only the persisted source's event and arguments, with no cleanup identity", async () => {
   const prepared = await prepare();
   const poll = {

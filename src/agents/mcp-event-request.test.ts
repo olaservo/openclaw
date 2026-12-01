@@ -117,6 +117,49 @@ it.each(["json", "sse"] as const)("sends one direct MCP 2 request and accepts %s
     },
   });
 });
+it("delivers correlated stream notifications in order before completing", async () => {
+  mocks.fetch.mockImplementation(async (_url, init) => {
+    const { id } = readRequest(init);
+    const frame = (kind: string, subscriptionId: unknown) => ({
+      jsonrpc: "2.0",
+      method: "notifications/events/" + kind,
+      params: {
+        heartbeatMs: 15000,
+        _meta: { "io.modelcontextprotocol/subscriptionId": subscriptionId },
+      },
+    });
+    const frames = [
+      frame("active", id),
+      frame("event", "another-stream"),
+      frame("heartbeat", id),
+      {
+        jsonrpc: "2.0",
+        id,
+        result: { resultType: "complete", _meta: { "io.modelcontextprotocol/subscriptionId": id } },
+      },
+    ];
+    return new Response(
+      frames.map((f) => "event: message\ndata: " + JSON.stringify(f) + "\n\n").join(""),
+      {
+        headers: { "content-type": "text/event-stream" },
+      },
+    );
+  });
+  const seen: string[] = [];
+  await request({
+    method: "events/stream",
+    signal: AbortSignal.timeout(5000),
+    params: { name: "diner.customer", cursor: null, arguments: {} },
+    onNotification: async (method) => {
+      seen.push(method);
+    },
+  });
+  expect(seen).toEqual(["notifications/events/active", "notifications/events/heartbeat"]);
+  expect(new Headers(mocks.fetch.mock.calls[0]?.[1]?.headers).get("mcp-name")).toBe(
+    "diner.customer",
+  );
+});
+
 it.each(["DNS", "response", "OAuth"] as const)("rejects revocation at %s", async (stage) => {
   let current = true;
   function revoke<T>(value: T) {

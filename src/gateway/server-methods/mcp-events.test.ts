@@ -114,7 +114,8 @@ it("discovers before listing and returns one explicit page without server-privat
   expect(mocks.release).toHaveBeenCalledOnce();
   expect(mocks.prepare.mock.calls[0]?.[0].principal.requester).toBeUndefined();
 });
-it("accepts the SEP-3415 extension entry and lists poll events, not push-only ones", async () => {
+it("accepts the SEP-3415 extension entry and lists poll and push-only events", async () => {
+  const pushEvent = { ...event, name: "calendar.pushed", delivery: ["push"] };
   const pollEvent = { ...event, name: "calendar.polled", delivery: ["poll"] };
   mocks.request.mockImplementation(async (input) =>
     input.method === "server/discover"
@@ -122,13 +123,13 @@ it("accepts the SEP-3415 extension entry and lists poll events, not push-only on
           supportedVersions: ["2026-07-28"],
           capabilities: { extensions: { "io.modelcontextprotocol/events": {} } },
         }
-      : { events: [event, pollEvent, { ...event, name: "calendar.pushed", delivery: ["push"] }] },
+      : { events: [event, pollEvent, pushEvent] },
   );
   const f = fixture();
   await f.run();
   expect(f.respond).toHaveBeenCalledWith(
     true,
-    { serverName: "calendar", events: [event, pollEvent] },
+    { serverName: "calendar", events: [event, pollEvent, pushEvent] },
     undefined,
   );
 });

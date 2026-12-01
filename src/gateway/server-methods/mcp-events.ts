@@ -48,9 +48,8 @@ function projectCatalog(value: unknown) {
     };
   });
   return {
-    // OpenClaw consumes webhook and poll delivery; push (events/stream) is not implemented.
-    events: events.filter(
-      (event) => event.delivery.includes("webhook") || event.delivery.includes("poll"),
+    events: events.filter((event) =>
+      event.delivery.some((mode) => ["webhook", "push", "poll"].includes(mode)),
     ),
     ...(value.nextCursor !== undefined ? { nextCursor: value.nextCursor } : {}),
   };

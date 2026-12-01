@@ -2,14 +2,14 @@
 
 Optional bundled source for event-driven OpenClaw automations. This implements
 OpenAI's versioned MCP Events webhook profile for MCP 2.0 (protocol version
-2026-07-28) and poll delivery (`events/poll`) from the MCP Events extension
-(SEP-3415). Push streams and the gap and terminated controls are not implemented.
+2026-07-28) and push (`events/stream`) and poll delivery (`events/poll`) from the MCP Events extension
+(SEP-3415). The webhook gap and terminated controls are not implemented.
 
 ## Setup
 
 1. Configure and authenticate an HTTP MCP server through OpenClaw's existing MCP
    connection settings. This plugin does not store a second set of credentials.
-2. Enable `mcp-events`. Without `callbackOrigin`, events arrive by poll and
+2. Enable `mcp-events`. Without `callbackOrigin`, events arrive by push or poll and
    no public route is needed. For webhook delivery, configure `callbackOrigin` with a
    public HTTPS origin and forward only `/plugins/mcp-events/callback/*` through
    your reverse proxy. Do not expose the Gateway administration surface. OpenClaw
@@ -31,9 +31,9 @@ OpenAI's versioned MCP Events webhook profile for MCP 2.0 (protocol version
 
 The connected server must advertise `capabilities.extensions["io.modelcontextprotocol/events"]`
 (or the earlier `capabilities.events`) from `server/discover` and support
-`events/list` plus, per event, `events/poll` or `events/subscribe` and
+`events/list` plus, per event, `events/stream`, `events/poll` or `events/subscribe` and
 `events/unsubscribe`, on the same native authenticated endpoint. OpenClaw uses
-webhook when `callbackOrigin` is configured and the event offers it, else poll. Schemas and filters come from that account's
+webhook when `callbackOrigin` is configured and the event offers it, then prefers push over polling. Schemas and filters come from that account's
 catalog. Subscription identity includes its principal, callback URL, event name,
 and canonical JSON arguments.
 

@@ -11,8 +11,9 @@ export type SubscriptionBinding = {
   principalId: string;
   arguments: Record<string, unknown>;
   definition: EventDefinition;
-  /** Webhook delivery only. A binding without a callback URL receives its events by poll. */
+  /** Webhook delivery only. */
   callbackUrl?: string;
+  push?: true;
   secret?: string;
   previousSecret?: { value: string; until: number };
   pendingSecret?: string;
@@ -29,6 +30,7 @@ export type SubscriptionBinding = {
   lastError?:
     | "subscribe_failed"
     | "poll_failed"
+    | "stream_failed"
     | "cleanup_failed"
     | "source_unavailable"
     | "state_unavailable";
