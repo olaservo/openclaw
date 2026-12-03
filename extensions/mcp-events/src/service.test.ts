@@ -19,6 +19,7 @@ import { resolvePinnedHostnameWithPolicy } from "openclaw/plugin-sdk/ssrf-runtim
 import { asOptionalRecord as record } from "openclaw/plugin-sdk/string-coerce-runtime";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import plugin, { getMcpEventsDiagnostics } from "../index.js";
+import { resolveMcpEventSourceOptions } from "./config.js";
 import { createCallbackHandler } from "./http.js";
 import { parseSubscriptionResult } from "./protocol.js";
 import { McpEventsService } from "./service.js";
@@ -103,6 +104,9 @@ describe("MCP Events callback and subscription lifecycle", () => {
   let deps: McpEventsDependencies;
   let subscribed: Array<Record<string, unknown>>;
   let unsubscribed: Array<Record<string, unknown>>;
+  let offered: string[];
+  let polled: Array<Record<string, unknown>>;
+  let pollReplies: Array<Record<string, unknown> | Error>;
   let rejectedWrites: number;
   let rejectedDeletes: number;
   let beforeReply: (() => Promise<void>) | undefined;
@@ -173,6 +177,9 @@ describe("MCP Events callback and subscription lifecycle", () => {
     schedules = new Map();
     subscribed = [];
     unsubscribed = [];
+    offered = ["webhook"];
+    polled = [];
+    pollReplies = [];
     const assertCurrent = () => {
       if (!sources[0]?.enabled || sources[0].sourceIdentity !== "generation-a") {
         throw new Error("Source revoked");
@@ -257,7 +264,21 @@ describe("MCP Events callback and subscription lifecycle", () => {
               return { supportedVersions: ["2026-07-28"], capabilities: { events: {} } };
             }
             if (method === "events/list") {
-              return { events: [definition] };
+              return { events: [{ ...definition, delivery: offered }] };
+            }
+            if (method === "events/poll") {
+              polled.push(params);
+              const next = pollReplies.shift() ?? {
+                events: [],
+                cursor: params.cursor ?? "cursor-0",
+                truncated: false,
+                hasMore: false,
+                nextPollMs: 30_000,
+              };
+              if (next instanceof Error) {
+                throw next;
+              }
+              return next;
             }
             subscribed.push(params);
             subscription = {
@@ -301,6 +322,7 @@ describe("MCP Events callback and subscription lifecycle", () => {
   afterEach(async () => {
     await current?.stop();
     current = undefined;
+    await state.closeOpenClawStateDatabaseAsync();
     state.closeOpenClawStateDatabaseForTest();
     vi.unstubAllEnvs();
     await rm(directory, { recursive: true, force: true });
@@ -487,7 +509,7 @@ describe("MCP Events callback and subscription lifecycle", () => {
     ]);
     expect(await pending()).toMatchObject([{ attempts: 0 }, { attempts: 0 }]);
     expect(schedules.get("drain")?.atMs).toBeGreaterThan(now);
-    current!.requestDrain("authored-job");
+    current!.ingress.requestDrain("authored-job");
     await runSchedule("drain");
     expect(await pending()).toMatchObject([{ attempts: 0 }, { attempts: 0 }]);
     expect(deps.cron.runEvent).toHaveBeenCalledTimes(2);
@@ -676,6 +698,241 @@ describe("MCP Events callback and subscription lifecycle", () => {
     expect(unsubscribed).toHaveLength(1);
     expect(await pending()).toHaveLength(0);
   });
+
+  it.each(["schema", "size"])(
+    "checkpoints a rejected %s occurrence and admits the next push",
+    async (kind) => {
+      offered = ["push"];
+      const prepare = deps.prepareSource;
+      let skippedCursor: string | null | undefined;
+      deps = {
+        ...deps,
+        prepareSource: async (input) => ({
+          ...(await prepare(input)),
+          stream: async (_params, _signal, receive) => {
+            await receive("notifications/events/active", { cursor: "before", truncated: false });
+            const data = { text: kind === "size" ? "x".repeat(262145) : 42 };
+            await receive("notifications/events/event", { ...event("bad"), cursor: "skip", data });
+            skippedCursor = (await bindings().entries())[0]?.value.cursor;
+            await receive("notifications/events/event", { ...event("good"), cursor: "after" });
+          },
+        }),
+      };
+      current = new McpEventsService(deps);
+      await current.start();
+      const [binding] = current.bindings.values();
+      expect(binding).toBeDefined();
+      await binding!.pending;
+      expect((await bindings().entries())[0]?.value.cursor).toBe("after");
+      expect(skippedCursor).toBe("skip");
+      expect((await pending()).map((row) => row.payload.eventId)).toEqual(["good"]);
+      await runSchedule("drain");
+      expect(deps.cron.runEvent).toHaveBeenCalledWith(
+        "authored-job",
+        expect.objectContaining({ eventId: "good" }),
+      );
+    },
+  );
+
+  it("queues a pushed occurrence before checkpointing and resumes the stream on restart", async () => {
+    const prepare = deps.prepareSource;
+    const requests: unknown[] = [];
+    offered = ["push", "poll"];
+    deps = {
+      ...deps,
+      prepareSource: async (input) => ({
+        ...(await prepare(input)),
+        stream: async (params, signal, receive) => {
+          requests.push(params.cursor);
+          await receive("notifications/events/active", { cursor: params.cursor, truncated: false });
+          await receive("notifications/events/event", event());
+          await receive("notifications/events/heartbeat", { cursor: "cursor-2" });
+          await new Promise<void>((resolve) => {
+            if (signal.aborted) {
+              resolve();
+            } else {
+              signal.addEventListener("abort", () => resolve(), { once: true });
+            }
+          });
+        },
+      }),
+    };
+    current = new McpEventsService(deps);
+    await current.start();
+    await vi.waitFor(async () =>
+      expect((await bindings().entries())[0]?.value.cursor).toBe("cursor-2"),
+    );
+    expect(await pending()).toHaveLength(1);
+    expect(diagnostics()).toMatchObject([{ delivery: "push", status: "active" }]);
+    await current.stop();
+    deps = { ...deps, scheduler: createScheduler() };
+    current = new McpEventsService(deps);
+    await current.start();
+    await vi.waitFor(() => expect(requests).toEqual([null, "cursor-2"]));
+    expect(polled).toEqual([]);
+  });
+
+  it("polls without a callback, honoring hasMore and nextPollMs, and resumes its cursor after restart", async () => {
+    deps = { ...deps, config: { maxPendingEvents: 2 } };
+    offered = ["webhook", "poll"];
+    current = new McpEventsService(deps);
+    await current.start();
+    const [binding] = diagnostics();
+    assert(binding && "bindingId" in binding, "Missing poll binding");
+    expect(binding).toMatchObject({ delivery: "poll", status: "active", replayAvailable: true });
+    expect(subscribed).toHaveLength(0);
+    expect(polled).toEqual([
+      {
+        name: "comment.created",
+        arguments: { document_id: "doc-1" },
+        cursor: null,
+        maxEvents: 32,
+      },
+    ]);
+    const key = "refresh:" + binding.bindingId;
+    expect(scheduled(key).atMs - now).toBe(30_000);
+    // An Automation change elsewhere must not pull the next poll forward.
+    await current.reconcile();
+    expect(polled).toHaveLength(1);
+    expect(scheduled(key).atMs - now).toBe(30_000);
+    const batch = { cursor: "cursor-2", truncated: false, hasMore: true, nextPollMs: 30_000 };
+    const invalid = { ...event("evt-invalid"), data: { text: 1 } };
+    const oversized = { ...event("evt-oversized"), data: { text: "x".repeat(262_144) } };
+    pollReplies.push(
+      { ...batch, events: [event("evt-1"), invalid, oversized, event("evt-2")] },
+      { ...batch, events: [event("evt-2")], cursor: "cursor-3", hasMore: false, nextPollMs: 10 },
+    );
+    await runSchedule(key, true);
+    expect(polled.at(-1)?.cursor).toBe("cursor-0");
+    expect(scheduled(key).atMs).toBe(now);
+    await runSchedule(key, true);
+    expect(polled.at(-1)?.cursor).toBe("cursor-2");
+    expect(scheduled(key).atMs - now).toBe(1_000);
+    expect(deps.logger.warn).toHaveBeenCalledWith(expect.stringContaining("skipped 2 polled"));
+    // hasMore with an empty batch makes no progress, so it waits for the floor instead of spinning.
+    pollReplies.push({ ...batch, events: [], cursor: "cursor-3", nextPollMs: 0 });
+    await runSchedule(key, true);
+    expect(scheduled(key).atMs - now).toBe(1_000);
+    // The repeated evt-2 is deduplicated by the same ingress queue webhook callbacks use.
+    expect((await pending()).map((row) => row.payload.eventId)).toEqual(["evt-1", "evt-2"]);
+    // Like the Cron owner, consume the claim with the run receipt so the lane moves on.
+    vi.mocked(deps.cron.runEvent).mockImplementation(async (_jobId, input) => {
+      const { id, token } = input.claim!;
+      expect(await queue().complete({ id, claim: { token } })).toBe(true);
+      return { kind: "transferred", receiptId: "receipt", runId: "run" };
+    });
+    await runSchedule("drain");
+    expect(await pending()).toHaveLength(1);
+    await runSchedule("drain", true);
+    expect(vi.mocked(deps.cron.runEvent).mock.calls).toEqual([
+      ["authored-job", expect.objectContaining({ eventId: "evt-1" })],
+      ["authored-job", expect.objectContaining({ eventId: "evt-2" })],
+    ]);
+    expect(
+      (await post(JSON.stringify(event()), "evt-1", undefined, binding.bindingId)).status,
+    ).toBe(410);
+    await current.stop();
+    deps = { ...deps, scheduler: createScheduler() };
+    current = new McpEventsService(deps);
+    await current.start();
+    expect(polled.at(-1)?.cursor).toBe("cursor-3");
+    expect(diagnostics()).toMatchObject([{ bindingId: binding.bindingId, delivery: "poll" }]);
+  });
+
+  it("re-polls a queued batch when its cursor write fails, without a duplicate queue row", async () => {
+    offered = ["poll"];
+    await current!.start();
+    const [binding] = diagnostics();
+    assert(binding && "bindingId" in binding, "Missing poll binding");
+    const key = "refresh:" + binding.bindingId;
+    const reply = {
+      events: [event("evt-1")],
+      cursor: "cursor-2",
+      truncated: false,
+      hasMore: false,
+      nextPollMs: 30_000,
+    };
+    pollReplies.push(reply, reply);
+    rejectedWrites = 1; // The cursor write after durable enqueue fails, as in a crash.
+    await runSchedule(key, true);
+    expect(diagnostics()).toMatchObject([{ lastError: "poll_failed" }]);
+    await runSchedule(key, true);
+    expect(polled.map((request) => request.cursor)).toEqual([null, "cursor-0", "cursor-0"]);
+    expect((await pending()).map((row) => row.payload.eventId)).toEqual(["evt-1"]);
+    expect(diagnostics()).toMatchObject([{ failures: 0, replayAvailable: true }]);
+  });
+
+  it("keeps a webhook binding stored before poll delivery and refreshes it unchanged", async () => {
+    const { delivery: _delivery, ...storedDefinition } = definition;
+    const id = "11111111-2222-4333-8444-555555555555";
+    const stored: SubscriptionBinding = {
+      version: 1,
+      bindingId: id,
+      jobId: "authored-job",
+      sourceIdentity: "generation-a",
+      serverName: "configured-server",
+      accountId: "configured-account",
+      principalId: "native-principal-1",
+      arguments: { document_id: "doc-1" },
+      definition: storedDefinition,
+      callbackUrl: "https://receiver.example.com/plugins/mcp-events/callback/" + id,
+      secret: "whsec_" + Buffer.alloc(32, 7).toString("base64"),
+      status: "active",
+      remoteId: "remote-subscription",
+      refreshBefore: now + 60_000,
+      cursor: "cursor-1",
+      cursorRevision: 1,
+      truncated: false,
+      nextAttemptAt: now + 48_000,
+      failures: 0,
+      cleanupPending: false,
+      updatedAt: now,
+    };
+    await bindings().register(id, stored);
+    await current!.start();
+    expect(subscribed).toHaveLength(0);
+    expect(diagnostics()).toMatchObject([{ bindingId: id, delivery: "webhook", status: "active" }]);
+    await runSchedule("refresh:" + id, true);
+    expect(subscribed).toEqual([
+      expect.objectContaining({
+        cursor: "cursor-1",
+        delivery: expect.objectContaining({ url: stored.callbackUrl }),
+      }),
+    ]);
+  });
+
+  it("backs off failed polls and rediscovers after NotFound without unsubscribing", async () => {
+    offered = ["poll"];
+    await current!.start();
+    const [first] = diagnostics();
+    assert(first && "bindingId" in first, "Missing poll binding");
+    // Poll is chosen when the event offers no webhook, even with a callback configured.
+    expect(first).toMatchObject({ delivery: "poll" });
+    const key = "refresh:" + first.bindingId;
+    pollReplies.push(Object.assign(new Error("Upstream unavailable"), { code: -32603 }));
+    await runSchedule(key, true);
+    expect(diagnostics()).toMatchObject([{ lastError: "poll_failed", failures: 1 }]);
+    expectBoundedRetry(key);
+    now = scheduled(key).atMs + 5_000;
+    await runSchedule(key);
+    // Recovery clears the stored backoff, so a restart now would poll at once.
+    expect(diagnostics()).toMatchObject([{ failures: 0, nextAttemptAt: now }]);
+    pollReplies.push(Object.assign(new Error("Event type removed"), { code: -32023 }));
+    await runSchedule(key, true);
+    await runSchedule("cleanup:" + first.bindingId);
+    const polls = polled.length;
+    await runSchedule("reconcile");
+    const [second] = diagnostics();
+    assert(second && "bindingId" in second, "Missing replacement binding");
+    expect(second.bindingId).not.toBe(first.bindingId);
+    // The replacement's first poll backs off, so a server that keeps refusing cannot spin a rebind loop.
+    expect(polled).toHaveLength(polls);
+    expectBoundedRetry("refresh:" + second.bindingId);
+    await runSchedule("refresh:" + second.bindingId, true);
+    expect(polled.at(-1)?.cursor).toBeNull();
+    expect(diagnostics()).toMatchObject([{ delivery: "poll", status: "active" }]);
+    expect(unsubscribed).toHaveLength(0);
+  });
 });
 
 it("discovers events under the active tool owner without accepting an argument-selected agent", async () => {
@@ -708,6 +965,41 @@ it("discovers events under the active tool owner without accepting an argument-s
     "tool owner retired",
   );
   expect(request).toHaveBeenCalledOnce();
+});
+
+it("gives each catalog event the automation schedule this plugin reads", async () => {
+  const api = pluginTest.createTestPluginApi({ runtime: createPluginRuntimeMock() });
+  const register = vi.spyOn(api, "registerTool");
+  const catalogEvent = {
+    name: "diner.customer",
+    delivery: ["push", "poll"],
+    inputSchema: { type: "object" },
+    payloadSchema: { type: "object" },
+  };
+  vi.spyOn(api.runtime.gateway, "request").mockResolvedValue({
+    serverName: "kitchen",
+    events: [catalogEvent],
+  });
+  plugin.register(api);
+  const descriptor = register.mock.calls[0]?.[0];
+  assert(descriptor && typeof descriptor === "object" && "create" in descriptor);
+  const tool = descriptor.create({ agentId: "main", assertInvocationCurrent: () => {} });
+  assert(tool && !Array.isArray(tool), "Expected one catalog tool");
+  const result = await tool.execute("discover", { serverName: "kitchen" });
+  const schedule = {
+    kind: "event",
+    source: "mcp-events",
+    options: { server: "kitchen", name: "diner.customer", arguments: {} },
+  };
+  expect(result.details).toEqual({
+    serverName: "kitchen",
+    events: [{ ...catalogEvent, schedule }],
+  });
+  expect(resolveMcpEventSourceOptions(schedule.options)).toEqual({
+    serverName: "kitchen",
+    name: "diner.customer",
+    arguments: {},
+  });
 });
 
 it.each([

@@ -430,6 +430,7 @@ export function createPluginServiceMcpEvents(params: {
           method: Parameters<typeof requestMcpEvent>[0]["method"],
           originalParams: Record<string, unknown>,
           signal: AbortSignal,
+          onNotification?: Parameters<typeof requestMcpEvent>[0]["onNotification"],
         ) => {
           const cleanupOnly = method === "events/unsubscribe";
           const previous = pending;
@@ -481,6 +482,36 @@ export function createPluginServiceMcpEvents(params: {
                 ? { cursor: requestParams.cursor }
                 : {};
             let expiresAt: number | undefined;
+            if (method === "events/poll" || method === "events/stream") {
+              const job = admitted.captured.job;
+              const { cursor, maxEvents } = requestParams;
+              if (
+                job.schedule.kind !== "event" ||
+                requestParams.name !== job.schedule.options.name ||
+                !isDeepStrictEqual(requestParams.arguments, job.schedule.options.arguments ?? {}) ||
+                !(cursor === null || (typeof cursor === "string" && cursor.length <= 16_384)) ||
+                !(
+                  maxEvents === undefined ||
+                  (typeof maxEvents === "number" &&
+                    Number.isSafeInteger(maxEvents) &&
+                    maxEvents > 0 &&
+                    maxEvents <= 1000)
+                )
+              ) {
+                throw new Error(
+                  "MCP Events " +
+                    (method === "events/poll" ? "poll" : "stream") +
+                    " does not match its persisted source.",
+                );
+              }
+              // Poll holds no server-side subscription, so there is no cleanup identity to capture.
+              wireParams = {
+                name: requestParams.name,
+                arguments: requestParams.arguments,
+                cursor,
+                ...(method === "events/poll" && maxEvents !== undefined ? { maxEvents } : {}),
+              };
+            }
             if (method === "events/subscribe") {
               const identity = subscriptionIdentity(requestParams);
               const job = admitted.captured.job;
@@ -549,6 +580,7 @@ export function createPluginServiceMcpEvents(params: {
                 serverName: input.serverName,
                 method,
                 params: wireParams,
+                ...(onNotification ? { onNotification } : {}),
                 signal,
                 assertCurrent: connection.assertCurrent,
               });
@@ -596,11 +628,17 @@ export function createPluginServiceMcpEvents(params: {
             revalidate,
             dispose,
             request: async (method, requestParams, signal) => {
-              if (!["server/discover", "events/list", "events/subscribe"].includes(method)) {
+              if (
+                !["server/discover", "events/list", "events/poll", "events/subscribe"].includes(
+                  method,
+                )
+              ) {
                 throw new Error("Unsupported MCP Events method.");
               }
               return await execute(method, requestParams, signal);
             },
+            stream: (requestParams, signal, onNotification) =>
+              execute("events/stream", requestParams, signal, onNotification),
             unsubscribe: (signal) => execute("events/unsubscribe", {}, signal),
           };
         } catch (error) {

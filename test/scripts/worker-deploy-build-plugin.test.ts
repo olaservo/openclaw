@@ -654,7 +654,7 @@ console.log("relocated worker facade activation follows the shared config snapsh
                 SystemRoot: process.env.SystemRoot,
                 WINDIR: process.env.WINDIR,
               },
-              30_000,
+              undefined, // The test signal bounds the full archive scan, including slow filesystems.
               { cwd: packageRoot, signal, requireProcessTreeExit: process.platform !== "win32" },
             ),
           );
@@ -662,7 +662,7 @@ console.log("relocated worker facade activation follows the shared config snapsh
           expect(closure.status, closure.stderr).toBe(0);
           expect(closure.stdout.trim()).toBe("OpenClaw package dist import closure passed.");
         }),
-      180_000,
+      process.platform === "win32" ? 600_000 : 180_000,
     );
 
     it("delivers image operations and file reads and edits from a relocated archive", async () => {

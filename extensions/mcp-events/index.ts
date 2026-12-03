@@ -5,7 +5,7 @@ import {
 import { asOptionalRecord as record } from "openclaw/plugin-sdk/string-coerce-runtime";
 import { resolveMcpEventsConfig } from "./src/config.js";
 import { createCallbackHandler } from "./src/http.js";
-import { CALLBACK_PREFIX, MCP_EVENTS_PROFILE } from "./src/protocol.js";
+import { CALLBACK_PREFIX, MCP_EVENTS_POLL_PROFILE, MCP_EVENTS_PROFILE } from "./src/protocol.js";
 import { McpEventsService } from "./src/service.js";
 import type { EventCron } from "./src/types.js";
 
@@ -18,6 +18,21 @@ const McpEventsParameters = {
   required: ["serverName"],
   additionalProperties: false,
 };
+
+/** The automations tool takes these keys; the catalog alone does not say so. */
+function addEventSchedules(result: unknown, serverName: string): void {
+  const events = record(result)?.events;
+  for (const event of Array.isArray(events) ? events : []) {
+    const entry = record(event);
+    if (entry && typeof entry.name === "string") {
+      entry.schedule = {
+        kind: "event",
+        source: "mcp-events",
+        options: { server: serverName, name: entry.name, arguments: {} },
+      };
+    }
+  }
+}
 
 function currentCron(context: OpenClawPluginServiceContextV2): EventCron {
   const cron = context.getCron?.();
@@ -35,7 +50,8 @@ export function getMcpEventsDiagnostics(service: McpEventsService) {
       sourceIdentity: facts.sourceIdentity,
       serverName: facts.serverName,
       name: facts.definition.name,
-      profile: MCP_EVENTS_PROFILE,
+      delivery: facts.push ? "push" : facts.callbackUrl === undefined ? "poll" : "webhook",
+      profile: facts.callbackUrl === undefined ? MCP_EVENTS_POLL_PROFILE : MCP_EVENTS_PROFILE,
       status: !live
         ? "revoked"
         : facts.refreshBefore && facts.refreshBefore <= service.now
@@ -66,7 +82,7 @@ export function getMcpEventsDiagnostics(service: McpEventsService) {
 export default definePluginEntry({
   id: "mcp-events",
   name: "MCP Events",
-  description: "Authenticated MCP webhook events for authored automations.",
+  description: "Authenticated MCP events, by webhook or poll, for authored automations.",
   configSchema: { parse: resolveMcpEventsConfig },
   register(api) {
     api.registerTool(
@@ -76,7 +92,7 @@ export default definePluginEntry({
           name: "mcp_events",
           label: "MCP Events",
           description:
-            "List webhook events and subscription argument schemas from a configured MCP server. Use the descriptors to create an Automation event source; this tool does not schedule or subscribe by itself. Pass nextCursor as cursor for another page.",
+            "List the events a configured MCP server offers, with their subscription argument schemas. Each event includes the schedule to pass to the automations tool: keep its source, server and name, and set options.arguments to match inputSchema. This tool does not schedule or subscribe by itself. Pass nextCursor as cursor for another page.",
           parameters: McpEventsParameters,
           execute: async (_id, input) => {
             context.assertInvocationCurrent();
@@ -95,6 +111,7 @@ export default definePluginEntry({
               ...(params.cursor !== undefined ? { cursor: params.cursor } : {}),
             });
             context.assertInvocationCurrent();
+            addEventSchedules(result, params.serverName);
             return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
           },
         }),
@@ -114,7 +131,7 @@ export default definePluginEntry({
     // Hooks carry change notifications, never retained caller-scoped scheduler handles.
     api.on("cron_changed", (event) => {
       if (event.action === "finished") {
-        service?.requestDrain(event.jobId);
+        service?.ingress.requestDrain(event.jobId);
       } else if (
         event.action === "added" ||
         event.action === "updated" ||
