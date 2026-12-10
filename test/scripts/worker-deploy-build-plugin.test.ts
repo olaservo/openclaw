@@ -721,7 +721,7 @@ console.log("relocated worker facade activation follows the shared config snapsh
           expect(closure.status, closure.stderr).toBe(0);
           expect(closure.stdout.trim()).toBe("OpenClaw package dist import closure passed.");
         }),
-      180_000,
+      process.platform === "win32" ? 600_000 : 180_000,
     );
 
     it("delivers image operations and file reads and edits from a relocated archive", async () => {

@@ -38,6 +38,7 @@ import {
 import { prepareCronCreatorSession } from "./cron-creator-session.js";
 import { isCronInvalidRequestError } from "./cron-error-classification.js";
 import {
+  assertCronEventSourceSchedule,
   captureCronCreatorSession,
   requiresExplicitAgentRuntimeToolsAllow,
   normalizeCronAddRequest,
@@ -121,6 +122,7 @@ export const cronAddHandler: GatewayRequestHandler = async ({
   let capture: ReturnType<typeof resolveCronCreatorAuthorityCapture>;
   try {
     assertCronModelJobAllowed(client, cfg, jobCreate);
+    assertCronEventSourceSchedule(jobCreate.schedule);
     capture = resolveCronCreatorAuthorityCapture(callerScope);
     execPolicy = resolveCronStreamExecPolicy(
       client,

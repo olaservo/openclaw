@@ -11,15 +11,30 @@ export const MCP_EVENTS_PROTOCOL_VERSION = "2026-07-28";
 export type McpEventRequestMethod =
   | "server/discover"
   | "events/list"
+  | "events/stream"
+  | "events/poll"
   | "events/subscribe"
   | "events/unsubscribe";
 
 /** Preserve protocol dispositions without exposing remote diagnostic bodies or credentials. */
 class McpEventRequestError extends Error {
-  constructor(code: number, reason?: string) {
+  constructor(
+    readonly code: number,
+    reason?: string,
+  ) {
     super("MCP Events request failed (code " + code + (reason ? ", reason " + reason : "") + ")");
     this.name = "McpEventRequestError";
   }
+}
+
+/** SEP-2243 field value: plain when header-safe ASCII, otherwise the Base64 sentinel form. */
+function encodeMcpHeaderValue(value: string): string {
+  const plain =
+    value.length > 0 &&
+    value === value.trim() &&
+    !(value.startsWith("=?base64?") && value.endsWith("?=")) &&
+    /^[\t\x20-\x7e]*$/u.test(value);
+  return plain ? value : "=?base64?" + Buffer.from(value, "utf8").toString("base64") + "?=";
 }
 
 /** Transport failures may carry credentials beyond their message; expose only redacted diagnostics. */
@@ -42,6 +57,7 @@ export async function requestMcpEvent(params: {
   agentDir?: string;
   requesterScope?: SessionMcpRequesterScope;
   signal?: AbortSignal;
+  onNotification?: (method: string, params: Record<string, unknown>) => Promise<void>;
   assertCurrent: () => void;
 }): Promise<unknown> {
   params.assertCurrent();
@@ -49,7 +65,12 @@ export async function requestMcpEvent(params: {
   if (config?.kind !== "http" || config.transportType !== "streamable-http") {
     throw new Error("MCP Events requires a configured Streamable HTTP server.");
   }
-  const deadline = AbortSignal.timeout(config.requestTimeoutMs);
+  const stream = params.method === "events/stream";
+  if (stream && (!params.signal || !params.onNotification)) {
+    throw new Error("MCP Events streams require cancellation and a notification handler.");
+  }
+  const watchdog = new AbortController();
+  const deadline = stream ? watchdog.signal : AbortSignal.timeout(config.requestTimeoutMs);
   const signal = params.signal ? AbortSignal.any([params.signal, deadline]) : deadline;
   const assertCurrent = () => {
     signal.throwIfAborted();
@@ -64,7 +85,13 @@ export async function requestMcpEvent(params: {
     cfg: params.cfg,
     agentDir: params.agentDir,
     requesterScope: params.requesterScope,
-    requestHeaders: { "Mcp-Method": params.method },
+    // SEP-3415 routes events/poll, subscribe, and unsubscribe by event name; events/list has none.
+    requestHeaders: {
+      "Mcp-Method": params.method,
+      ...(typeof params.params?.name === "string"
+        ? { "Mcp-Name": encodeMcpHeaderValue(params.params.name) }
+        : {}),
+    },
     beforeRequest: assertCurrent,
   });
   if (!resolved || resolved.transportType !== "streamable-http") {
@@ -76,8 +103,63 @@ export async function requestMcpEvent(params: {
   const response = createDeferredCore<unknown>();
   // start/authority can fail before the response is awaited.
   void response.promise.catch(() => undefined);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let idleMs = config.requestTimeoutMs;
+  let active = false;
+  let queued = 0;
+  let drainingBacklog = false;
+  let deliveries = Promise.resolve();
+  const armWatchdog = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => watchdog.abort(new Error("MCP Events stream timed out.")), idleMs);
+    timer.unref();
+  };
   const callbacks = {
     onmessage: (message: JSONRPCMessage) => {
+      if (drainingBacklog) {
+        return;
+      }
+      if (stream && !("id" in message) && "method" in message) {
+        const frame = message.params;
+        if (
+          !isRecord(frame) ||
+          !isRecord(frame._meta) ||
+          frame._meta["io.modelcontextprotocol/subscriptionId"] !== id ||
+          !message.method.startsWith("notifications/events/")
+        ) {
+          return;
+        }
+        if (message.method === "notifications/events/active") {
+          const heartbeat = frame.heartbeatMs;
+          if (typeof heartbeat !== "number" || !Number.isSafeInteger(heartbeat) || heartbeat <= 0) {
+            watchdog.abort(new Error("Invalid MCP Events heartbeat interval."));
+            return;
+          }
+          active = true;
+          idleMs = Math.min(2_147_483_647, heartbeat * 3);
+        }
+        if (!active) {
+          watchdog.abort(new Error("MCP Events stream is out of sequence."));
+          return;
+        }
+        if (queued >= 32) {
+          // Close the transport, then join the accepted prefix in finally. The next
+          // request resumes after its durable writes. External cancellation still applies.
+          drainingBacklog = true;
+          clearTimeout(timer);
+          response.reject(new Error("MCP Events stream exceeded its backlog."));
+          return;
+        }
+        queued++;
+        armWatchdog();
+        deliveries = deliveries.then(async () => {
+          assertCurrent();
+          await params.onNotification!(message.method, frame);
+          queued--;
+        });
+        void deliveries.catch((error: unknown) => watchdog.abort(error));
+        return;
+      }
       if (!("id" in message) || message.id !== id) {
         return;
       }
@@ -90,7 +172,16 @@ export async function requestMcpEvent(params: {
           ),
         );
       } else if ("result" in message) {
-        response.resolve(message.result);
+        if (
+          stream &&
+          (message.result.resultType !== "complete" ||
+            !isRecord(message.result._meta) ||
+            message.result._meta["io.modelcontextprotocol/subscriptionId"] !== id)
+        ) {
+          response.reject(new Error("Invalid MCP Events stream result."));
+        } else {
+          void deliveries.then(() => response.resolve(message.result), response.reject);
+        }
       } else {
         response.reject(new Error("MCP Events received an invalid response."));
       }
@@ -105,6 +196,9 @@ export async function requestMcpEvent(params: {
   let sending: Promise<void> | undefined;
   try {
     assertCurrent();
+    if (stream) {
+      armWatchdog();
+    }
     await transport.start();
     assertCurrent();
     sending = transport.send({
@@ -130,11 +224,13 @@ export async function requestMcpEvent(params: {
     }
     throw new McpEventTransportError(redactMcpDiagnosticError(error));
   } finally {
+    clearTimeout(timer);
     signal.removeEventListener("abort", onAbort);
     // Closing cancels a still-open SSE response after its final JSON-RPC result.
     try {
       await transport.close();
       await sending?.catch(() => undefined);
+      await deliveries.catch(() => undefined);
     } finally {
       Object.assign(transport, { onmessage: undefined, onerror: undefined, onclose: undefined });
     }

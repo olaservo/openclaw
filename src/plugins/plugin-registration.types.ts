@@ -422,9 +422,15 @@ export type OpenClawPluginServiceContext = {
       /** Refresh current policy and credential-owner facts; retired authorization never revives. */
       revalidate: () => Promise<void>;
       request: (
-        method: "server/discover" | "events/list" | "events/subscribe",
+        /** events/poll is accepted only for the persisted source's own event name and arguments. */
+        method: "server/discover" | "events/list" | "events/poll" | "events/subscribe",
         params: Record<string, unknown>,
         signal: AbortSignal,
+      ) => Promise<unknown>;
+      stream?: (
+        params: Record<string, unknown>,
+        signal: AbortSignal,
+        onNotification: (method: string, params: Record<string, unknown>) => Promise<void>,
       ) => Promise<unknown>;
       /** Close subscribe admission and clean up this handle’s captured webhook identity. */
       unsubscribe: (signal: AbortSignal) => Promise<unknown>;

@@ -1,0 +1,4 @@
+# The stacked MCP Events polling and push suites exercise durable replay, transport
+# backpressure, invalid events, subscription recovery, Gateway automation delivery,
+# and save-time refusal of event schedules their source plugin cannot read.
+193
