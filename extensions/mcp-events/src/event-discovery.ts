@@ -13,6 +13,15 @@ export async function discoverEvent(
   if (!advertisesEvents(discovered)) {
     throw new Error("Configured MCP server does not advertise MCP 2.0 events");
   }
+  return readEventDefinition(source, options.name, options.arguments, signal);
+}
+
+export async function readEventDefinition(
+  source: Awaited<ReturnType<McpEventsDependencies["prepareSource"]>>,
+  name: string,
+  args: Record<string, unknown>,
+  signal: AbortSignal,
+) {
   let cursor: string | undefined;
   const seen = new Set<string>();
   let definition;
@@ -21,7 +30,7 @@ export async function discoverEvent(
       await source.request("events/list", cursor ? { cursor } : {}, signal),
     );
     source.assertCurrent();
-    definition = catalog.events.find((event) => event.name === options.name);
+    definition = catalog.events.find((event) => event.name === name);
     if (definition || !catalog.nextCursor) {
       break;
     }
@@ -33,7 +42,7 @@ export async function discoverEvent(
   }
   if (
     !definition ||
-    !validateJsonSchemaValue({ schema: definition.inputSchema, value: options.arguments }).ok
+    !validateJsonSchemaValue({ schema: definition.inputSchema, value: args }).ok
   ) {
     throw new Error("MCP event or subscription arguments are unavailable");
   }

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { asOptionalRecord as record } from "openclaw/plugin-sdk/string-coerce-runtime";
 import { preflightCallbackOrigin, resolveMcpEventSourceOptions } from "./config.js";
-import { discoverEvent } from "./event-discovery.js";
+import { discoverEvent, readEventDefinition } from "./event-discovery.js";
 import { McpEventsIngress } from "./ingress.js";
 import {
   CALLBACK_PREFIX,
@@ -314,9 +314,16 @@ export class McpEventsService extends McpEventsRuntime {
       await this.authority.refresh(binding);
       const source = binding.source!;
       const guard = this.authority.guard(binding);
-      if (binding.facts.status === "active" && !binding.facts.pendingSecret) {
+      if (binding.facts.status === "active") {
+        const definition = await readEventDefinition(
+          source,
+          binding.facts.definition.name,
+          binding.facts.arguments,
+          this.signal,
+        );
         await this.mutate(binding, (facts) => {
-          facts.pendingSecret = createSigningSecret();
+          facts.definition = definition;
+          facts.pendingSecret ??= createSigningSecret();
         });
       }
       const secret = binding.facts.pendingSecret ?? binding.facts.secret;
